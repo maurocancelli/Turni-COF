@@ -267,9 +267,25 @@ def pulisci_riposi(val):
         return "Nessuno"
     return str(val).strip()
 
-def turno_infrasettimanale(squadra, numero_settimana):
-    ciclo = numero_settimana % 4
+# Ancoraggio della rotazione: lunedì della settimana ISO 1 del 2026.
+# Per tutte le settimane del 2026 il risultato è IDENTICO al vecchio calcolo
+# (numero settimana ISO % 4), ma poi la rotazione prosegue senza salti attraverso
+# il cambio d'anno. Prima, negli anni da 53 settimane (come il 2026), la W53 e la
+# W1 successiva cadevano nello stesso ciclo e una squadra faceva due volte lo stesso turno.
+LUNEDI_ANCORA_ROTAZIONE = datetime.date(2025, 12, 29)
+
+def indice_rotazione(lunedi):
+    return (lunedi - LUNEDI_ANCORA_ROTAZIONE).days // 7 + 1
+
+def turno_infrasettimanale(squadra, lunedi):
+    ciclo = indice_rotazione(lunedi) % 4
     return MATRICE_TURNI[ciclo][int(squadra)]
+
+def lunedi_settimana_iso(anno, week):
+    """Lunedì della settimana ISO (anno, week). Il 4 gennaio cade sempre nella W1."""
+    quattro_gen = datetime.date(anno, 1, 4)
+    lun_w1 = quattro_gen - datetime.timedelta(days=quattro_gen.weekday())
+    return lun_w1 + datetime.timedelta(weeks=week - 1)
 
 def colora_celle(valore):
     v = str(valore)
@@ -1199,11 +1215,9 @@ def leggi_dom_s_precedente(week_target, anno_target):
     Restituisce dict nome -> valore_dom_s (stringa) dalla settimana
     immediatamente prima di week_target. Se non esiste ritorna {}.
     """
-    w = week_target - 1
-    a = anno_target
-    if w < 1:
-        w = 52
-        a -= 1
+    lun_prec = lunedi_settimana_iso(anno_target, week_target) - datetime.timedelta(days=7)
+    iso_prec = lun_prec.isocalendar()
+    a, w = iso_prec[0], iso_prec[1]
     df = carica_settimana(a, w)
     if df is None or "Dom_S" not in df.columns:
         return {}
@@ -1238,7 +1252,7 @@ def genera_tabellone(week_num, anno, lunedi, dom_s_prec, target_pct):
                 except Exception:
                     pass
         in_ferie = week_num in ferie_set
-        in_ferie_succ = (week_num + 1) in ferie_set
+        in_ferie_succ = (lunedi + datetime.timedelta(days=7)).isocalendar()[1] in ferie_set
         mal_dal = parse_data_malattia(dip.get("Malattia Dal"))
         mal_al = parse_data_malattia(dip.get("Malattia Fino Al"))
         rows.append({
@@ -1255,7 +1269,7 @@ def genera_tabellone(week_num, anno, lunedi, dom_s_prec, target_pct):
     # ── Turni infrasettimanali Lun-Sab ──
     for idx, row in df.iterrows():
         dip = dip_map[row["Dipendente"]]
-        t_base = turno_infrasettimanale(dip["Squadra"], week_num)
+        t_base = turno_infrasettimanale(dip["Squadra"], lunedi)
         for chiave, offset in zip(GIORNI_CHIAVI[1:7], OFFSETS[1:7]):
             data_g = lunedi + datetime.timedelta(days=offset)
             in_mal = in_malattia(data_g, row["_mal_dal"], row["_mal_al"])
