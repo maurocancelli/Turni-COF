@@ -85,7 +85,14 @@ GIORNI_CHIAVI = ["Dom_P", "Lun", "Mar", "Mer", "Gio", "Ven", "Sab", "Dom_S"]
 GIORNI_BASE   = ["Lunedì", "Martedì", "Mercoledì", "Giovedì", "Venerdì", "Sabato"]
 OFFSETS       = [-1, 0, 1, 2, 3, 4, 5, 6]
 
-OPZIONI_TURNO  = ["06:00-13:00", "06:00-13:00*", "07:00-14:00", "07:00-14:00*", "12:30-19:30", "13:00-20:00", "RIPOSO", "MALATTIA", "FERIE", "PERMESSO", "CORSO"]
+# Turni CENTRALI (spezzati): due tratti, occupano sia la casella del mattino sia quella
+# del pomeriggio. Il valore "grezzo" salvato è la versione standard (6h30); l'orario
+# reale si adatta al contratto accorciando il tratto del pomeriggio (vedi TRADUZIONE_ORARI).
+CENTRALE_1 = "09:00-12:00/13:00-16:30"
+CENTRALE_2 = "10:00-13:00/14:00-17:30"
+CENTRALI   = (CENTRALE_1, CENTRALE_2)
+
+OPZIONI_TURNO  = ["06:00-13:00", "06:00-13:00*", "07:00-14:00", "07:00-14:00*", "12:30-19:30", "13:00-20:00", CENTRALE_1, CENTRALE_2, "RIPOSO", "MALATTIA", "FERIE", "PERMESSO", "CORSO"]
 TARGET_DEFAULT = {"Dom_P": 45, "Lun": 90, "Mar": 75, "Mer": 75, "Gio": 75, "Ven": 90, "Sab": 90, "Dom_S": 45}
 TARGET_DOM     = 10
 
@@ -123,12 +130,16 @@ TRADUZIONE_ORARI = {
         "07:00-14:00": "07:45-14:00",
         "12:30-19:30": "12:30-18:45",
         "13:00-20:00": "13:45-20:00",
+        CENTRALE_1: "09:00-12:00/13:00-16:15",
+        CENTRALE_2: "10:00-13:00/14:00-17:15",
     },
     "Contratto 6,40": {
         "06:00-13:00": "06:00-12:40",
         "07:00-14:00": "07:20-14:00",
         "12:30-19:30": "12:30-19:10",
         "13:00-20:00": "13:20-20:00",
+        CENTRALE_1: "09:00-12:00/13:00-16:40",
+        CENTRALE_2: "10:00-13:00/14:00-17:40",
     },
 }
 
@@ -159,6 +170,28 @@ def traduci_orario_visualizzato(val, tipo_orario):
     tradotto = TRADUZIONE_ORARI[tipo].get(base, base)
     return tradotto + "*" if asterisco else tradotto
 
+def e_centrale(val):
+    return "/" in str(val)
+
+def segmenti_centrale(val):
+    """'09:00-12:00/13:00-16:15*' -> [(9, 0, 12, 0), (13, 0, 16, 15)]"""
+    val = str(val)
+    base = val[:-1] if val.endswith("*") else val
+    out = []
+    for seg in base.split("/"):
+        ini, fin = seg.split("-")
+        h1, m1 = (int(x) for x in ini.split(":"))
+        h2, m2 = (int(x) for x in fin.split(":"))
+        out.append((h1, m1, h2, m2))
+    return out
+
+def testi_centrale(val):
+    """-> ('9-12', '13-16.15'): il testo per la casella del mattino e per quella del pomeriggio."""
+    def f(h, m):
+        return str(h) if m == 0 else f"{h}.{m:02d}"
+    (a1, b1, c1, d1), (a2, b2, c2, d2) = segmenti_centrale(val)
+    return f"{f(a1, b1)}-{f(c1, d1)}", f"{f(a2, b2)}-{f(c2, d2)}"
+
 def ore_turno(val, tipo_orario):
     """
     Restituisce la durata in ore (float) di un turno 'grezzo' per il Tipo
@@ -168,6 +201,12 @@ def ore_turno(val, tipo_orario):
         return 0.0
     orario_reale = traduci_orario_visualizzato(val, tipo_orario)
     base = orario_reale[:-1] if orario_reale.endswith("*") else orario_reale
+    if "/" in base:
+        try:
+            return sum((h2 * 60 + m2) - (h1 * 60 + m1)
+                       for h1, m1, h2, m2 in segmenti_centrale(base)) / 60.0
+        except Exception:
+            return 0.0
     try:
         inizio, fine = base.split("-")
         h_in, m_in = (int(x) for x in inizio.split(":"))
@@ -293,6 +332,7 @@ def colora_celle(valore):
     if v == "FERIE":     return "background-color:#ffe6cc;color:#cc6600;font-weight:bold;"
     if v in ("PERMESSO", "CORSO"): return "background-color:#e6f2ff;color:#0066cc;"
     if v == "RIPOSO":    return "background-color:#f2f2f2;color:#7f7f7f;"
+    if "/" in v:         return "background-color:#fff4d6;color:#9a6700;"
     if "06:00" in v:     return "background-color:#e6ffed;color:#1a7f37;"
     if "12:30" in v or "13:00" in v: return "background-color:#fbefff;color:#8250df;"
     return ""
@@ -412,6 +452,11 @@ def genera_pdf_settimana(df, week_num, lun_w, col_labels, definitiva):
                 riga.append(val)
                 riga.append("")
                 cell_kind[(r_idx, gi)] = ("assente", val)
+            elif e_centrale(val):
+                t1, t2 = testi_centrale(val)
+                riga.append(t1)
+                riga.append(t2)
+                cell_kind[(r_idx, gi)] = ("centrale", (t1, t2))
             else:
                 txt, fascia = fmt_orario(val, is_domenica=(chiave == "Dom_S"), tipo_orario=tipo_orario_dip)
                 if fascia == "mattino":
@@ -489,6 +534,9 @@ def genera_pdf_settimana(df, week_num, lun_w, col_labels, definitiva):
             style_cmds.append(("BACKGROUND", (c2, r_idx), (c2, r_idx), colors.HexColor("#FBEFFF")))
             fs = 9.5 if len(val) <= 11 else 8
             style_cmds.append(("FONTSIZE", (c2, r_idx), (c2, r_idx), fs))
+        elif kind == "centrale":
+            style_cmds.append(("BACKGROUND", (c1, r_idx), (c2, r_idx), colors.HexColor("#FFF4D6")))
+            style_cmds.append(("FONTSIZE", (c1, r_idx), (c2, r_idx), 9))
 
     # Righe alterne bianco/grigio chiarissimo SOLO dove non c'e' gia' un colore assenza
     for r_idx in range(1, len(data_table)):
@@ -614,6 +662,11 @@ def genera_pdf_esposizione(df, week_num, lun_w, col_labels, definitiva):
                     riga.append(val)
                     riga.append("")
                     cell_kind[(r_idx, gi)] = ("assente", val)
+                elif e_centrale(val):
+                    t1, t2 = testi_centrale(val)
+                    riga.append(t1)
+                    riga.append(t2)
+                    cell_kind[(r_idx, gi)] = ("centrale", (t1, t2))
                 else:
                     txt, fascia = fmt_orario(val, is_domenica=(chiave == "Dom_S"), tipo_orario=tipo_orario_dip)
                     if fascia == "mattino":
@@ -675,6 +728,9 @@ def genera_pdf_esposizione(df, week_num, lun_w, col_labels, definitiva):
                 style_cmds.append(("BACKGROUND", (c2, r_idx), (c2, r_idx), colors.HexColor("#FBEFFF")))
                 fs = 12 if len(val) <= 9 else (10 if len(val) <= 11 else 9)
                 style_cmds.append(("FONTSIZE", (c2, r_idx), (c2, r_idx), fs))
+            elif kind == "centrale":
+                style_cmds.append(("BACKGROUND", (c1, r_idx), (c2, r_idx), colors.HexColor("#FFF4D6")))
+                style_cmds.append(("FONTSIZE", (c1, r_idx), (c2, r_idx), 10))
 
         for r_idx in range(1, len(data_table)):
             if r_idx % 2 == 0:
@@ -739,6 +795,18 @@ def genera_excel_settimana(df, week_num, lun_w, col_labels, definitiva):
         DOMENICA_INIZIO_MATTINA_HM) e fine sempre 13:00, SENZA arrotondamento
         (solo visualizzazione, l'orario reale salvato resta invariato)."""
         base = val[:-1] if val.endswith("*") else val
+        if "/" in base:
+            try:
+                (a1, b1, c1, d1), (a2, b2, c2, d2) = segmenti_centrale(base)
+            except Exception:
+                return ("", "", "", "")
+
+            def _quarto(h, m):
+                quarti = round(m / 15) * 15
+                if quarti == 60:
+                    h, quarti = h + 1, 0
+                return f"{h:02d}.{quarti:02d}"
+            return (_quarto(a1, b1), _quarto(c1, d1), _quarto(a2, b2), _quarto(c2, d2))
         try:
             inizio, fine = base.split("-")
             h_in, m_in = int(inizio.split(":")[0]), int(inizio.split(":")[1])
@@ -1747,6 +1815,7 @@ with tab_turni:
                     "CORSO":    "background-color:#e6f2ff;color:#0066cc;",
                     "mattino":    "background-color:#e6ffed;color:#1a7f37;",
                     "pomeriggio": "background-color:#fbefff;color:#8250df;",
+                    "centrale":   "background-color:#fff4d6;color:#9a6700;",
                 }
                 EVIDENZIA_GIALLO = "#FFF59D"
 
@@ -1817,8 +1886,16 @@ with tab_turni:
                                 f'font-weight:bold;border-left:2px solid #000;{style}">{val_vis}</td>'
                             )
                         else:
-                            txt, fascia = fmt_orario_vista(val_vis)
-                            if fascia == "mattino":
+                            if e_centrale(val_vis):
+                                txt, fascia = "", "centrale"
+                            else:
+                                txt, fascia = fmt_orario_vista(val_vis)
+                            if fascia == "centrale":
+                                style_m = style_p = palette_vista["centrale"]
+                                if cella_modificata:
+                                    style_m = style_p = sostituisci_bg(style_m, EVIDENZIA_GIALLO)
+                                txt_m, txt_p = testi_centrale(val_vis)
+                            elif fascia == "mattino":
                                 style_m = palette_vista["mattino"]
                                 if cella_modificata:
                                     style_m = sostituisci_bg(style_m, EVIDENZIA_GIALLO)
@@ -1864,8 +1941,9 @@ with tab_turni:
                 anagrafica_idx_report = st.session_state.df_anagrafica.set_index("Nome")
                 report = []
                 for chiave in GIORNI_CHIAVI:
-                    op_m = (df_modificato[chiave].isin(["06:00-13:00", "06:00-13:00*", "07:00-14:00", "07:00-14:00*"])).sum()
-                    op_p = (df_modificato[chiave].isin(["12:30-19:30", "13:00-20:00"])).sum()
+                    n_centrali = df_modificato[chiave].isin(CENTRALI).sum()
+                    op_m = (df_modificato[chiave].isin(["06:00-13:00", "06:00-13:00*", "07:00-14:00", "07:00-14:00*"])).sum() + 0.5 * n_centrali
+                    op_p = (df_modificato[chiave].isin(["12:30-19:30", "13:00-20:00"])).sum() + 0.5 * n_centrali
                     ore_tot = 0.0
                     for _, riga in df_modificato.iterrows():
                         try:
@@ -1875,9 +1953,9 @@ with tab_turni:
                         ore_tot += ore_turno(str(riga[chiave]), tipo_orario_dip)
                     report.append({
                         "Giorno": col_labels[chiave],
-                        "Mattina (06-13)": int(op_m),
-                        "Pomeriggio": int(op_p),
-                        "Tot. Operatori": int(op_m + op_p),
+                        "Mattina (06-13)": float(op_m),
+                        "Pomeriggio": float(op_p),
+                        "Tot. Operatori": float(op_m + op_p),
                         "Totale Ore": round(ore_tot, 2),
                         "Pezzi Stimati": int(ore_tot * pieces_ora),
                     })
@@ -1888,7 +1966,7 @@ with tab_turni:
                     if idx == "Totale Ore":
                         df_fmt.loc[idx] = [f"{v:.2f}".rstrip("0").rstrip(".") for v in df_report.loc[idx]]
                     else:
-                        df_fmt.loc[idx] = [f"{int(round(v))}" for v in df_report.loc[idx]]
+                        df_fmt.loc[idx] = [f"{float(v):.1f}".rstrip("0").rstrip(".") for v in df_report.loc[idx]]
 
                 styler = (
                     df_fmt.style
