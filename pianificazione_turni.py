@@ -7,7 +7,7 @@ from google.oauth2.service_account import Credentials
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import A4, landscape
 from reportlab.lib.units import mm
-from reportlab.platypus import SimpleDocTemplate, Table, TableStyle, Paragraph, Spacer, PageBreak
+from reportlab.platypus import SimpleDocTemplate, BaseDocTemplate, PageTemplate, Frame, KeepInFrame, Table, TableStyle, Paragraph, Spacer, PageBreak
 from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
 from reportlab.lib.enums import TA_CENTER
 from openpyxl import Workbook
@@ -326,6 +326,23 @@ def lunedi_settimana_iso(anno, week):
     lun_w1 = quattro_gen - datetime.timedelta(days=quattro_gen.weekday())
     return lun_w1 + datetime.timedelta(weeks=week - 1)
 
+# ─────────────────────────────────────────────
+# NUMERAZIONE VISIBILE DELLE SETTIMANE (solo etichetta)
+# La settimana lun-dom che contiene il 1° gennaio è la W1 di quell'anno; poi W2, W3...
+# Es.: 28/12/2026-3/1/2027 = W1 2027; 4-10/1/2027 = W2 2027.
+# ATTENZIONE: serve SOLO per mostrare il numero (schermo, PDF, Excel, nome file) e per
+# le ferie. Le chiavi di salvataggio su Google Sheets (turni, modifiche, note, blocchi)
+# restano quelle ISO di prima, quindi nulla di già salvato cambia né si sposta.
+# Per tutte le settimane del 2026 la numerazione coincide con quella ISO.
+# ─────────────────────────────────────────────
+def etichetta_settimana(lunedi):
+    """lunedi -> (anno_visibile, numero_settimana_visibile)"""
+    domenica = lunedi + datetime.timedelta(days=6)
+    anno = domenica.year
+    primo_gen = datetime.date(anno, 1, 1)
+    lun_w1 = primo_gen - datetime.timedelta(days=primo_gen.weekday())
+    return anno, (lunedi - lun_w1).days // 7 + 1
+
 def colora_celle(valore):
     v = str(valore)
     if v == "MALATTIA":  return "background-color:#ffcccc;color:#cc0000;font-weight:bold;"
@@ -346,23 +363,32 @@ def genera_pdf_settimana(df, week_num, lun_w, col_labels, definitiva):
     su entrambe le colonne del giorno.
     """
     buffer = io.BytesIO()
-    doc = SimpleDocTemplate(
-        buffer, pagesize=landscape(A4),
-        leftMargin=4*mm, rightMargin=4*mm, topMargin=6*mm, bottomMargin=6*mm
+    # Foglio di comodo, deve stare SEMPRE in una pagina: margini ridotti, cornice senza
+    # padding interno e, se le righe crescono ancora, riduzione proporzionale (KeepInFrame).
+    MARGINE = 4*mm
+    pag_w, pag_h = landscape(A4)
+    doc = BaseDocTemplate(
+        buffer, pagesize=(pag_w, pag_h),
+        leftMargin=MARGINE, rightMargin=MARGINE, topMargin=MARGINE, bottomMargin=MARGINE
     )
+    cornice_w, cornice_h = pag_w - 2 * MARGINE, pag_h - 2 * MARGINE
+    doc.addPageTemplates([PageTemplate(id="unica", frames=[Frame(
+        MARGINE, MARGINE, cornice_w, cornice_h,
+        leftPadding=0, rightPadding=0, topPadding=0, bottomPadding=0, id="cornice"
+    )])])
 
     styles = getSampleStyleSheet()
     title_style = ParagraphStyle(
         "TitoloWeek", parent=styles["Heading1"],
-        fontSize=22, textColor=colors.HexColor("#2E7D32"), spaceAfter=2
+        fontSize=18, leading=20, textColor=colors.HexColor("#2E7D32"), spaceBefore=0, spaceAfter=0
     )
     status_style_def = ParagraphStyle(
         "StatusDefinitivo", parent=styles["Normal"],
-        fontSize=13, textColor=colors.HexColor("#2E7D32"), fontName="Helvetica-Bold", spaceAfter=6
+        fontSize=11, leading=12, textColor=colors.HexColor("#2E7D32"), fontName="Helvetica-Bold", spaceAfter=2
     )
     status_style_prov = ParagraphStyle(
         "StatusProvvisorio", parent=styles["Normal"],
-        fontSize=13, textColor=colors.HexColor("#CC6600"), fontName="Helvetica-Bold", spaceAfter=6
+        fontSize=11, leading=12, textColor=colors.HexColor("#CC6600"), fontName="Helvetica-Bold", spaceAfter=2
     )
 
     giorni_pdf = ["Lun", "Mar", "Mer", "Gio", "Ven", "Sab", "Dom_S"]
@@ -385,7 +411,7 @@ def genera_pdf_settimana(df, week_num, lun_w, col_labels, definitiva):
         elementi.append(Paragraph("DEFINITIVO", status_style_def))
     else:
         elementi.append(Paragraph("PROVVISORIO", status_style_prov))
-    elementi.append(Spacer(1, 2*mm))
+    elementi.append(Spacer(1, 1*mm))
 
     def fmt_orario(val, is_domenica=False, tipo_orario=DEFAULT_TIPO_ORARIO):
         """Converte un orario (standard o tradotto per Tipo Orario) in
@@ -495,8 +521,8 @@ def genera_pdf_settimana(df, week_num, lun_w, col_labels, definitiva):
         ("FONTNAME", (0, 1), (0, -1), "Helvetica-Bold"),
         ("ALIGN", (0, 0), (0, -1), "LEFT"),
         ("LEFTPADDING", (0, 0), (0, -1), 5),
-        ("TOPPADDING", (0, 0), (-1, -1), 4),
-        ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+        ("TOPPADDING", (0, 0), (-1, -1), 3),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 3),
     ]
 
     # Merge header per ogni giorno (2 colonne)
@@ -551,7 +577,7 @@ def genera_pdf_settimana(df, week_num, lun_w, col_labels, definitiva):
     tbl.setStyle(TableStyle(style_cmds))
     elementi.append(tbl)
 
-    doc.build(elementi)
+    doc.build([KeepInFrame(cornice_w, cornice_h, elementi, mode="shrink")])
     buffer.seek(0)
     return buffer.getvalue()
 
@@ -1319,8 +1345,9 @@ def genera_tabellone(week_num, anno, lunedi, dom_s_prec, target_pct):
                     ferie_set.add(int(v))
                 except Exception:
                     pass
-        in_ferie = week_num in ferie_set
-        in_ferie_succ = (lunedi + datetime.timedelta(days=7)).isocalendar()[1] in ferie_set
+        # I numeri delle ferie sono quelli VISIBILI (vedi etichetta_settimana)
+        in_ferie = etichetta_settimana(lunedi)[1] in ferie_set
+        in_ferie_succ = etichetta_settimana(lunedi + datetime.timedelta(days=7))[1] in ferie_set
         mal_dal = parse_data_malattia(dip.get("Malattia Dal"))
         mal_al = parse_data_malattia(dip.get("Malattia Fino Al"))
         rows.append({
@@ -1520,7 +1547,8 @@ with tab_turni:
             flag  = "🔒" if is_definitiva(anno_w, week_w) else "📝"
             mod   = "✏️" if ha_modifiche_manuali(anno_w, week_w) else ""
             cur   = " ◀" if (anno_w == anno_corrente and week_w == week_corrente) else ""
-            labels_week.append(f"{flag}{mod} W{week_w} ({dom_p.day}/{dom_p.month}–{dom_s.day}/{dom_s.month}){cur}")
+            week_vis = etichetta_settimana(lun_w)[1]
+            labels_week.append(f"{flag}{mod} W{week_vis} ({dom_p.day}/{dom_p.month}–{dom_s.day}/{dom_s.month}){cur}")
 
         # ── Pre-genera la catena completa ──
         # Per ogni settimana: genera il tabellone "pulito" (senza modifiche manuali),
@@ -1660,7 +1688,7 @@ with tab_turni:
                             justify-content: flex-end;
                             padding-bottom: 16px;
                         ">
-                            WEEK {week_w}
+                            WEEK {etichetta_settimana(lun_w)[1]}
                         </div>
                     """, unsafe_allow_html=True)
                 with col_editor:
@@ -1736,31 +1764,31 @@ with tab_turni:
                         st.success("✅ Salvato!")
                         st.rerun()
                 with col3:
-                    excel_data = genera_excel_settimana(df_modificato, week_w, lun_w, col_labels, definitiva)
+                    excel_data = genera_excel_settimana(df_modificato, etichetta_settimana(lun_w)[1], lun_w, col_labels, definitiva)
                     st.download_button(
                         label="📊 Esporta Excel",
                         data=excel_data,
-                        file_name=f"Turni_W{week_w}_{anno_w}.xlsx",
+                        file_name=f"Turni_W{etichetta_settimana(lun_w)[1]}_{etichetta_settimana(lun_w)[0]}.xlsx",
                         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                         width="stretch",
                         key=f"down_{anno_w}_{week_w}"
                     )
                 with col4:
-                    pdf_data = genera_pdf_settimana(df_modificato, week_w, lun_w, col_labels, definitiva)
+                    pdf_data = genera_pdf_settimana(df_modificato, etichetta_settimana(lun_w)[1], lun_w, col_labels, definitiva)
                     st.download_button(
                         label="🖨️ Esporta PDF",
                         data=pdf_data,
-                        file_name=f"Turni_W{week_w}_{anno_w}.pdf",
+                        file_name=f"Turni_W{etichetta_settimana(lun_w)[1]}_{etichetta_settimana(lun_w)[0]}.pdf",
                         mime="application/pdf",
                         width="stretch",
                         key=f"pdf_{anno_w}_{week_w}"
                     )
                 with col5:
-                    pdf_esposizione_data = genera_pdf_esposizione(df_modificato, week_w, lun_w, col_labels, definitiva)
+                    pdf_esposizione_data = genera_pdf_esposizione(df_modificato, etichetta_settimana(lun_w)[1], lun_w, col_labels, definitiva)
                     st.download_button(
                         label="📌 PDF per esposizione",
                         data=pdf_esposizione_data,
-                        file_name=f"Turni_W{week_w}_{anno_w}_esposizione.pdf",
+                        file_name=f"Turni_W{etichetta_settimana(lun_w)[1]}_{etichetta_settimana(lun_w)[0]}_esposizione.pdf",
                         mime="application/pdf",
                         width="stretch",
                         key=f"pdf_exp_{anno_w}_{week_w}"
@@ -2009,9 +2037,9 @@ with tab_anagrafica:
         "Riposo 2": st.column_config.SelectboxColumn("Riposo 2 (PT)", options=["Nessuno"] + GIORNI_BASE),
         "Malattia Dal": st.column_config.DateColumn("Malattia Dal", format="DD/MM/YYYY"),
         "Malattia Fino Al": st.column_config.DateColumn("Malattia Fino Al", format="DD/MM/YYYY"),
-        "Ferie W1": st.column_config.NumberColumn("Ferie W1 (N. Sett. ISO)", min_value=1, max_value=53),
-        "Ferie W2": st.column_config.NumberColumn("Ferie W2 (N. Sett. ISO)", min_value=1, max_value=53),
-        "Ferie W3": st.column_config.NumberColumn("Ferie W3 (N. Sett. ISO)", min_value=1, max_value=53),
+        "Ferie W1": st.column_config.NumberColumn("Ferie W1 (N. Settimana)", min_value=1, max_value=53),
+        "Ferie W2": st.column_config.NumberColumn("Ferie W2 (N. Settimana)", min_value=1, max_value=53),
+        "Ferie W3": st.column_config.NumberColumn("Ferie W3 (N. Settimana)", min_value=1, max_value=53),
         "Tipo Orario": st.column_config.SelectboxColumn("Tipo Orario", options=TIPO_ORARIO_OPZIONI, required=True),
         "Domenica Fissa": st.column_config.CheckboxColumn(
             "Domenica Fissa", default=False,
