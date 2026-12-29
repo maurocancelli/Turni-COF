@@ -83,6 +83,13 @@ with col_codice:
 GIORNI_LABELS = ["Dom", "Lun", "Mar", "Mer", "Gio", "Ven", "Sab", "Dom"]
 GIORNI_CHIAVI = ["Dom_P", "Lun", "Mar", "Mer", "Gio", "Ven", "Sab", "Dom_S"]
 GIORNI_BASE   = ["Lunedì", "Martedì", "Mercoledì", "Giovedì", "Venerdì", "Sabato"]
+
+# Part time a 4 giorni da 6h40 (circa 26h40 a settimana): lavora Dom, Lun, Ven, Sab;
+# riposi fissi di default Mar, Mer, Gio. Domenica una sì e una no: nelle settimane in cui
+# non lavora la Dom_P recupera lavorando UNO dei giorni di riposo.
+CONTRATTO_PT_4GG = "PT 4gg"
+RIPOSI_DEFAULT_PT_4GG = ["Martedì", "Mercoledì", "Giovedì"]
+CONTRATTI_OPZIONI = ["FT", "PT", CONTRATTO_PT_4GG]
 OFFSETS       = [-1, 0, 1, 2, 3, 4, 5, 6]
 
 # Turni CENTRALI (spezzati): due tratti, occupano sia la casella del mattino sia quella
@@ -995,7 +1002,7 @@ WS_NOTE = "note"
 COLONNE_TURNI = tuple(["Anno", "Week", "Definitiva", "Dipendente", "Contratto", "Squadra"] + GIORNI_CHIAVI)
 COLONNE_MODIFICHE = ("Anno", "Week", "Dipendente", "Colonna", "Valore")
 COLONNE_ANAGRAFICA = ("Nome", "Contratto", "Squadra", "Riposo 1", "Riposo 2",
-                       "Malattia Dal", "Malattia Fino Al", "Ferie W1", "Ferie W2", "Ferie W3", "Tipo Orario", "Domenica Fissa")
+                       "Malattia Dal", "Malattia Fino Al", "Ferie W1", "Ferie W2", "Ferie W3", "Tipo Orario", "Domenica Fissa", "Riposo 3")
 COLONNE_NOTE = ("Anno", "Week", "Testo")
 
 @st.cache_resource(show_spinner=False)
@@ -1250,7 +1257,7 @@ def init_anagrafica():
     df = _leggi_worksheet_df(WS_ANAGRAFICA, COLONNE_ANAGRAFICA, _cache_bust())
     if not df.empty:
         df = df.replace("", None)
-        for col in ["Riposo 1", "Riposo 2"]:
+        for col in ["Riposo 1", "Riposo 2", "Riposo 3"]:
             df[col] = df[col].apply(pulisci_riposi)
         for col in ["Squadra", "Ferie W1", "Ferie W2", "Ferie W3"]:
             df[col] = pd.to_numeric(df[col], errors="coerce")
@@ -1283,7 +1290,7 @@ def init_anagrafica():
     for nome, contratto, sq in nomi_base:
         rows.append({
             "Nome": nome, "Contratto": contratto, "Squadra": sq,
-            "Riposo 1": "Nessuno", "Riposo 2": "Nessuno",
+            "Riposo 1": "Nessuno", "Riposo 2": "Nessuno", "Riposo 3": "Nessuno",
             "Malattia Dal": None, "Malattia Fino Al": None,
             "Ferie W1": None, "Ferie W2": None, "Ferie W3": None,
             "Tipo Orario": None, "Domenica Fissa": False,
@@ -1429,6 +1436,39 @@ def genera_tabellone(week_num, anno, lunedi, dom_s_prec, target_pct):
                     if df.at[idx, chiave] not in {"MALATTIA", "FERIE"}:
                         df.at[idx, chiave] = "RIPOSO"
                     break
+
+    # ── Riposi PT 4gg (lavora Dom, Lun, Ven, Sab; riposi fissi, default Mar/Mer/Gio) ──
+    # Lavora Dom_P  -> tutti i riposi fissi (4 giorni di lavoro: Dom_P + Lun, Ven, Sab)
+    # NON lavora Dom_P -> recupera la domenica lavorando UNO dei giorni di riposo, scelto
+    # dove la copertura è più scarsa rispetto al target (resta un normale turno, modificabile).
+    originali_4gg = {}
+    recuperi_4gg = []
+    for idx, row in df.iterrows():
+        if row["Contratto"] != CONTRATTO_PT_4GG or row["_in_ferie"]:
+            continue
+        dip = dip_map[row["Dipendente"]]
+        riposi = [r for r in [dip.get("Riposo 1"), dip.get("Riposo 2"), dip.get("Riposo 3")]
+                  if isinstance(r, str) and r.strip() and r != "Nessuno"]
+        if not riposi:
+            riposi = list(RIPOSI_DEFAULT_PT_4GG)
+        ha_lavorato_dom = str(df.at[idx, "Dom_P"]) not in ASSENTE
+        giorni_riposo = []
+        for g in riposi:
+            for chiave, offset in zip(GIORNI_CHIAVI[1:7], OFFSETS[1:7]):
+                if GIORNI_BASE[offset] == g:
+                    if df.at[idx, chiave] not in {"MALATTIA", "FERIE"}:
+                        originali_4gg[(idx, chiave)] = df.at[idx, chiave]
+                        df.at[idx, chiave] = "RIPOSO"
+                        giorni_riposo.append(chiave)
+                    break
+        if not (ha_lavorato_dom or row["_dom_fissa"]) and giorni_riposo:
+            recuperi_4gg.append((idx, giorni_riposo))
+    for idx, giorni in recuperi_4gg:
+        miglior = max(
+            giorni,
+            key=lambda k: n_totale * target_pct.get(k, 0.75) - (~df[k].isin(ASSENTE)).sum()
+        )
+        df.at[idx, miglior] = originali_4gg[(idx, miglior)]
 
     # ── Riposo FT (un giorno Lun-Sab, completa dopo i PT) ──
     # Solo per chi LAVORA Dom_P: ha già il riposo domenicale, quindi
@@ -2023,6 +2063,15 @@ with tab_anagrafica:
         if "Domenica Fissa" in df_show.columns else False
     )
 
+    pt4_non_640 = df_show.loc[
+        (df_show["Contratto"] == CONTRATTO_PT_4GG) & (df_show["Tipo Orario"] != "Contratto 6,40"), "Nome"
+    ].tolist()
+    if pt4_non_640:
+        st.warning(
+            f"⚠️ «{CONTRATTO_PT_4GG}» è un part time da 6h40 al giorno: imposta Tipo Orario «Contratto 6,40» per: "
+            + ", ".join(map(str, pt4_non_640))
+        )
+
     senza_tipo = df_show.loc[~df_show["Tipo Orario"].isin(TIPO_ORARIO_OPZIONI), "Nome"].tolist()
     if senza_tipo:
         st.warning(
@@ -2031,10 +2080,14 @@ with tab_anagrafica:
         )
 
     config_anagrafica = {
-        "Contratto": st.column_config.SelectboxColumn("Contratto", options=["FT", "PT"], required=True),
+        "Contratto": st.column_config.SelectboxColumn("Contratto", options=CONTRATTI_OPZIONI, required=True),
         "Squadra": st.column_config.NumberColumn("Squadra", min_value=1, max_value=4, step=1, required=True),
         "Riposo 1": st.column_config.SelectboxColumn("Riposo 1 (PT)", options=["Nessuno"] + GIORNI_BASE),
         "Riposo 2": st.column_config.SelectboxColumn("Riposo 2 (PT)", options=["Nessuno"] + GIORNI_BASE),
+        "Riposo 3": st.column_config.SelectboxColumn(
+            "Riposo 3 (PT 4gg)", options=["Nessuno"] + GIORNI_BASE,
+            help="Solo per il part time a 4 giorni. Se i riposi sono tutti vuoti si usa Martedì, Mercoledì, Giovedì."
+        ),
         "Malattia Dal": st.column_config.DateColumn("Malattia Dal", format="DD/MM/YYYY"),
         "Malattia Fino Al": st.column_config.DateColumn("Malattia Fino Al", format="DD/MM/YYYY"),
         "Ferie W1": st.column_config.NumberColumn("Ferie W1 (N. Settimana)", min_value=1, max_value=53),
@@ -2046,8 +2099,14 @@ with tab_anagrafica:
             help="Se spuntato lavora sempre Dom_P e Dom_S, con asterisco (ferie e malattia hanno la precedenza)."
         ),
     }
+    if "Riposo 3" not in df_show.columns:
+        df_show["Riposo 3"] = "Nessuno"
+    ordine_colonne = ["Nome", "Contratto", "Squadra", "Riposo 1", "Riposo 2", "Riposo 3",
+                      "Malattia Dal", "Malattia Fino Al", "Ferie W1", "Ferie W2", "Ferie W3",
+                      "Tipo Orario", "Domenica Fissa"]
     df_editato = st.data_editor(
         df_show, column_config=config_anagrafica,
+        column_order=[c for c in ordine_colonne if c in df_show.columns],
         num_rows="dynamic", width="stretch",
         hide_index=True, key="anagrafica_editor"
     )
@@ -2062,24 +2121,35 @@ with tab_anagrafica:
         st.subheader("➕ Aggiungi Dipendente")
         with st.container(border=True):
             nuovo_nome      = st.text_input("Nome e Cognome")
-            nuovo_contratto = st.selectbox("Contratto", ["FT", "PT"])
+            nuovo_contratto = st.selectbox("Contratto", CONTRATTI_OPZIONI)
             nuova_squadra   = st.selectbox("Squadra", [1, 2, 3, 4])
             nuovo_r1 = st.selectbox("Riposo Fisso 1 (PT)", ["Nessuno"] + GIORNI_BASE)
             nuovo_r2 = st.selectbox("Riposo Fisso 2 (PT)", ["Nessuno"] + GIORNI_BASE)
+            nuovo_r3 = st.selectbox("Riposo Fisso 3 (solo PT 4gg)", ["Nessuno"] + GIORNI_BASE)
             nuovo_tipo_orario = st.selectbox("Tipo Orario", TIPO_ORARIO_OPZIONI)
             nuova_dom_fissa = st.checkbox("Domenica fissa (sempre con asterisco)")
             if st.button("Aggiungi", width="stretch"):
                 if not nuovo_nome.strip():
                     st.error("Inserisci un nome valido!")
                 else:
+                    r1_new, r2_new, r3_new = "Nessuno", "Nessuno", "Nessuno"
+                    tipo_new = nuovo_tipo_orario
+                    if nuovo_contratto == "PT":
+                        r1_new, r2_new = nuovo_r1, nuovo_r2
+                    elif nuovo_contratto == CONTRATTO_PT_4GG:
+                        r1_new, r2_new, r3_new = nuovo_r1, nuovo_r2, nuovo_r3
+                        if "Nessuno" == r1_new == r2_new == r3_new:
+                            r1_new, r2_new, r3_new = RIPOSI_DEFAULT_PT_4GG   # default Mar, Mer, Gio
+                        tipo_new = "Contratto 6,40"
                     nuova_riga = {
                         "Nome": nuovo_nome.upper(), "Contratto": nuovo_contratto,
                         "Squadra": nuova_squadra,
-                        "Riposo 1": nuovo_r1 if nuovo_contratto == "PT" else "Nessuno",
-                        "Riposo 2": nuovo_r2 if nuovo_contratto == "PT" else "Nessuno",
+                        "Riposo 1": r1_new,
+                        "Riposo 2": r2_new,
+                        "Riposo 3": r3_new,
                         "Malattia Dal": None, "Malattia Fino Al": None,
                         "Ferie W1": None, "Ferie W2": None, "Ferie W3": None,
-                        "Tipo Orario": nuovo_tipo_orario,
+                        "Tipo Orario": tipo_new,
                         "Domenica Fissa": nuova_dom_fissa,
                     }
                     nuovo_df = pd.concat([st.session_state.df_anagrafica, pd.DataFrame([nuova_riga])], ignore_index=True)
